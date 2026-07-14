@@ -210,7 +210,7 @@ function startColumnDrag(e: PointerEvent, head: HTMLElement) {
     document.querySelectorAll(".board.col-drop-board").forEach((b) => b.classList.remove("col-drop-board"));
     if (!dragging) return;
     if (target.boardId === originBoardId) {
-      if (target.index !== fromIndex) { ctx.store.moveColumn(originBoardId, fromIndex, target.index); playSound("drop"); }
+      if (target.index !== fromIndex) { ctx.store.moveColumn(originBoardId, columnId, target.index); playSound("drop"); }
     } else {
       ctx.store.moveColumnToBoard(columnId, target.boardId, target.index);
       playSound("drop");

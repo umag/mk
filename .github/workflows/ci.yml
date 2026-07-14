@@ -22,6 +22,7 @@ jobs:
         with:
           deno-version: v2.x
       - run: deno check server/main.ts
+      - run: deno task test:server   # Deno unit tests for the server (broadcast bus + sessions)
 
   docker-build:
     name: Docker build (verify)

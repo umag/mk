@@ -1,6 +1,6 @@
 import type { Board, Card, Column, ID, ViewState, WorldState } from "./types";
 import type { Op } from "./core/ops";
-import { applyOp, type CardLoc, findBoard, findCard, findColumn, isAncestor, nextColumnOf } from "./core/state";
+import { applyOp, applyOps, type CardLoc, findBoard, findCard, findColumn, isAncestor, nextColumnOf } from "./core/state";
 import { addLabelTo, removeLabelFrom } from "./core/labels";
 import { ARCHIVE_BOARD_ID } from "./core/done";
 import { archiveBoardObject, archiveSweepOps } from "./core/archive";
@@ -24,6 +24,11 @@ export class Store {
   private viewSubs = new Set<() => void>();
   private opSink: ((op: Op) => void) | null = null;
 
+  // Monotonic count of every applied change (local commit, remote frame, or setBoardSnap).
+  // The reconcile gate captures this before a snapshot GET and re-checks it after, so a
+  // mid-fetch edit can't be clobbered by a now-stale snapshot (see src/sync/reconcile.ts).
+  applyCounter = 0;
+
   constructor(initial: WorldState) {
     this.world = initial;
   }
@@ -40,14 +45,35 @@ export class Store {
   /** Replace the whole world (e.g. loaded from the server). Does NOT emit ops. */
   load(world: WorldState) {
     this.world = world;
-    if (this.view.focusedCardId && !findCard(world, this.view.focusedCardId)) this.view.focusedCardId = null;
-    if (this.view.focusedBoardId && !findBoard(world, this.view.focusedBoardId)) this.view.focusedBoardId = null;
+    this.scrubViewRefs();
+    this.applyCounter++;
     this.emitData();
+  }
+
+  /**
+   * Apply server-broadcast ops through the SHARED reducer without re-emitting to the op
+   * sink (that would loop back to the server) — instant, in-order, one re-render per frame.
+   */
+  applyRemote(ops: Op[]) {
+    applyOps(this.world, ops);
+    this.applyCounter++;
+    this.scrubViewRefs();
+    this.emitData();
+  }
+
+  /** Null out view references (focused card/board, open detail card) whose target no longer
+   *  exists — after a load() or a remote frame that deleted them. Shared so the two paths
+   *  can't drift. detailCardId being cleared is what drives the detail sheet's force-close. */
+  private scrubViewRefs() {
+    if (this.view.focusedCardId && !findCard(this.world, this.view.focusedCardId)) this.view.focusedCardId = null;
+    if (this.view.focusedBoardId && !findBoard(this.world, this.view.focusedBoardId)) this.view.focusedBoardId = null;
+    if (this.view.detailCardId && !findCard(this.world, this.view.detailCardId)) this.view.detailCardId = null;
   }
 
   /** Apply locally, persist via the sink, and re-render. */
   private commit(op: Op) {
     applyOp(this.world, op);
+    this.applyCounter++;
     this.opSink?.(op);
     this.emitData();
   }
@@ -161,8 +187,11 @@ export class Store {
     this.commit({ t: "deleteColumn", id: columnId });
   }
 
-  moveColumn(boardId: ID, from: number, to: number) {
-    this.commit({ t: "moveColumn", boardId, from, to });
+  moveColumn(boardId: ID, columnId: ID, to: number) {
+    // Identity, not a positional index: the caller passes the columnId captured at drag start,
+    // so a remote reorder arriving mid-drag can't make us move the wrong column.
+    if (!this.findColumn(columnId)) return;
+    this.commit({ t: "moveColumn", boardId, columnId, to });
   }
 
   moveColumnToBoard(columnId: ID, toBoardId: ID, index: number) {
@@ -232,6 +261,7 @@ export class Store {
   setBoardSnap(on: boolean) {
     const op: Op = { t: "setBoardSnap", on };
     applyOp(this.world, op);
+    this.applyCounter++; // keep the reconcile gate accurate even on this commit()-bypass path
     this.opSink?.(op);
   }
 

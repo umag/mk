@@ -181,8 +181,32 @@ The REST routes above are sugar over these, which the app itself uses for sync:
 |---|---|---|---|
 | `GET` | `/api/health` | — | `{ ok: true, boards: <count> }` |
 | `GET` | `/api/workspace` | — | the whole `WorldState` |
-| `PUT` | `/api/workspace` | `WorldState` | replaces everything |
-| `POST` | `/api/ops` | `{ ops: Op[] }` | applies ops through the reducer |
+| `PUT` | `/api/workspace` | `WorldState` | **seed only** — `{ ok, boards }` on an empty server, `409` once seeded |
+| `POST` | `/api/ops` | `{ ops: Op[] }` | applies ops through the reducer, then broadcasts them (see `/api/events`) |
+| `GET` | `/api/events` | — | **live-sync SSE stream** of applied ops (`text/event-stream`) |
+
+`PUT /api/workspace` is a first-run seed: it's accepted only when the server is empty and
+returns `409` afterwards (so a concurrent first-boot can't clobber the winner — the loser
+re-reconciles via `GET /api/workspace`). It is not a general "replace everything" route;
+use the REST routes to change a seeded workspace.
+
+## Live sync (`GET /api/events`)
+
+Every server-side write — a `POST /api/ops`, any REST card/board/column change, and the
+hourly archive sweep — is **broadcast** to open browsers over a Server-Sent Events stream, so
+a canvas updates live without a reload. Each message is `data: <SyncFrame JSON>\n\n` where a
+frame is `{ t: "ops", ops: Op[], origin: string|null }`; the browser replays `ops` through the
+same reducer via `store.applyRemote`.
+
+- **Behind the auth gate.** When auth is enabled the stream sits behind the cookie session
+  guard (an `EventSource` sends the `mk_session` cookie automatically). A **Bearer** token is
+  refused (`401`) — automation has no revocable session, and a stream must be cuttable on
+  logout / login-elsewhere. When auth is off (dev), the stream is anonymous.
+- **Revocation.** Streams are re-validated against the session table on a ~30s tick, so
+  logging out (or logging in elsewhere, which revokes the prior session) cuts the feed.
+- **Echo suppression.** Pass `?client=<id>` (an opaque per-tab token, `^[A-Za-z0-9_-]{1,64}$`,
+  also sent on `POST /api/ops`); the server won't echo a tab's own ops back to it. The id is a
+  best-effort echo token only — **not a security boundary**.
 
 `Op` is the discriminated union in `src/core/ops.ts` (`addCard`, `moveCard`,
 `updateCard`, `deleteCard`, `addComment`, `addBoard`, `addColumn`, …). Unlike the

@@ -17,7 +17,7 @@ export type Op =
   | { t: "addColumn"; boardId: ID; index: number; column: Column }
   | { t: "renameColumn"; id: ID; name: string }
   | { t: "setWip"; id: ID; wip: number | null }
-  | { t: "moveColumn"; boardId: ID; from: number; to: number }
+  | { t: "moveColumn"; boardId: ID; columnId: ID; to: number }
   | { t: "moveColumnTo"; columnId: ID; toBoardId: ID; index: number }
   | { t: "deleteColumn"; id: ID }
   | { t: "addCard"; columnId: ID; index: number; card: Card }

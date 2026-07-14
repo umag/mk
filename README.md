@@ -39,6 +39,8 @@ dependency-light **Vite/TypeScript** frontend. Keyboard-first throughout.
 - **Bespoke date picker**, inline board/column rename, card-detail sheet with notes + comments.
 - **Hidden Archive** — cards done ≥ 10 days auto-move there (swept server-side, headless).
 - **REST API** for external card/board/column management — see [`server/API.md`](server/API.md).
+- **Live canvas** — a change from any source (the REST API, the archive sweep, a second
+  tab/device) streams to every open board over SSE and updates it without a reload.
 
 ## Run with Docker
 

@@ -51,6 +51,16 @@ export function isDetailOpen() {
   return !!sheet;
 }
 
+/** Reflect a REMOTE change to the open card without stealing focus: force-close the sheet if
+ *  the card was deleted elsewhere, otherwise rebuild it (skipped while the user is typing in a
+ *  field, so a live update can't interrupt an in-progress edit). Wired to store data changes. */
+export function refreshIfOpen() {
+  if (!sheet || !currentId) return; // not open
+  if (!ctx.store.findCard(currentId)) { closeDetail(); return; } // card gone -> force-close
+  if (isField(document.activeElement)) return; // don't clobber an in-flight edit
+  rebuild();
+}
+
 function onKey(e: KeyboardEvent) {
   if (!sheet) return;
   // While a popover owns the keys, let it handle them (it closes on its own Esc).

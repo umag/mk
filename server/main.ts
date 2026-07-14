@@ -7,7 +7,8 @@ import { sanitizeLabels } from "../src/core/labels.ts";
 import { archiveSweepOps } from "../src/core/archive.ts";
 import { loadAll, openDb, saveAll } from "./db.ts";
 import { type AuthContext, createAuth } from "./auth.ts";
-import { isBlockedHost } from "../src/auth.ts";
+import { isBlockedHost, sha256Base64url } from "../src/auth.ts";
+import { createBroadcast } from "./broadcast.ts";
 
 // micro-kaiten persistence API. The same applyOps reducer the browser uses runs
 // here too, so the server can never diverge from the client's intent. On top of
@@ -20,6 +21,10 @@ const PORT = Number(Deno.env.get("MK_PORT") ?? 8787);
 const db = openDb(DB_PATH);
 let state: WorldState = loadAll(db);
 const auth = await createAuth(db);
+// Live-sync fan-out. When auth is ON, streams are re-validated (via auth.verifyByHash) on the
+// sweep tick so a revoked/expired session is cut server-side. When auth is OFF (dev / no secret)
+// there are no sessions to revoke, so the sweep is a no-op.
+const bus = createBroadcast(auth.enabled ? auth.verifyByHash : () => ({ valid: true }), { cap: 64 });
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
@@ -40,10 +45,22 @@ async function reqJson(req: Request, maxBytes = 256_000): Promise<unknown> {
 
 const mkId = (prefix: string) => `${prefix}-${crypto.randomUUID()}`;
 
-/** Apply ops through the shared reducer and persist in one shot. */
-function commit(ops: Op[]): void {
+/** The validated `?client=` echo token (an opaque per-tab id), or null if absent/malformed. */
+function clientOf(searchParams: URLSearchParams): string | null {
+  const c = searchParams.get("client") ?? "";
+  return /^[A-Za-z0-9_-]{1,64}$/.test(c) ? c : null;
+}
+
+/** Apply ops through the shared reducer, persist, THEN broadcast to open tabs. Persistence
+ *  is the only part that can affect the HTTP response — broadcast is fire-and-forget (it
+ *  never throws), so a dead SSE subscriber can never fail an already-committed write.
+ *  `origin` is the originating tab's client id (echo-suppressed for it), or null for
+ *  server-side writes (external REST, the archive sweep) that every tab should see. */
+function commit(ops: Op[], origin: string | null = null): void {
+  if (ops.length === 0) return; // nothing changed -> nothing to persist or broadcast
   applyOps(state, ops);
   saveAll(db, state);
+  bus.broadcast({ t: "ops", ops, origin });
 }
 
 /** A card flattened with its location — the external REST resource shape. */
@@ -200,11 +217,10 @@ async function fetchTitle(url: string): Promise<string | null> {
 function sweepArchive(): void {
   // Safety: never write on an empty world (a fresh/unseeded DB, or a transient
   // empty read). Otherwise the sweep's saveAll could overwrite real data.
-  if (state.boards.length === 0) return;
+  if (state.boards.length === 0) return; // guard stays LOCAL here, never folded into commit()
   const ops = archiveSweepOps(state, Date.now());
   if (!ops.length) return;
-  applyOps(state, ops);
-  saveAll(db, state);
+  commit(ops, null); // route through commit so archive moves broadcast live to every tab
   const moved = ops.filter((o) => o.t === "moveCard").length;
   if (moved) console.log(`auto-archived ${moved} card(s)`);
 }
@@ -218,6 +234,8 @@ function hourly(): void {
 
 hourly();
 setInterval(hourly, 60 * 60 * 1000);
+// Cut revoked/expired SSE streams within ~30s (logout / login-elsewhere revoke the session row).
+setInterval(() => void bus.sweep(Date.now()), 30_000);
 
 // Serve the built frontend (Docker / production) for any non-API request, with
 // SPA fallback to index.html. In dev this never runs — Vite serves the app and
@@ -275,6 +293,9 @@ async function route(
         if (!incoming || typeof incoming !== "object" || !Array.isArray((incoming as WorldState).boards)) {
           return json({ error: "invalid workspace: boards[] required" }, 400);
         }
+        // Seed-only: accept a first-run seed on an empty server; refuse (409) once seeded so a
+        // concurrent first-boot straggler can't clobber the winner — it re-reconciles instead.
+        if (state.boards.length > 0) return json({ error: "workspace already seeded" }, 409);
         state = incoming as WorldState;
         saveAll(db, state);
         return json({ ok: true, boards: state.boards.length });
@@ -284,9 +305,80 @@ async function route(
       const ops = (await reqJson(req, 5_000_000) as { ops?: unknown })?.ops;
       if (!Array.isArray(ops)) return json({ error: "ops[] required" }, 400);
       if (ops.length > 10_000) return json({ error: "too many ops" }, 400);
-      applyOps(state, ops as Op[]);
-      saveAll(db, state);
+      commit(ops as Op[], clientOf(searchParams)); // persist + broadcast to OTHER tabs
       return json({ ok: true, applied: ops.length });
+    }
+
+    // ---- live sync: SSE stream of applied ops (cookie sessions only, so it stays revocable) ----
+    if (parts[1] === "events" && parts.length === 2 && method === "GET") {
+      // When auth is ON: a Bearer/automation caller has no session row and couldn't be cut on
+      // logout / login-elsewhere, so it must not open a live stream — only cookie sessions do.
+      // When auth is OFF (dev), there's no session; the stream is anonymous.
+      if (auth.enabled && !ctx.token) return json({ error: "live events require a cookie session" }, 401);
+      const clientId = clientOf(searchParams);
+      if (!clientId) return json({ error: "a valid ?client= id is required" }, 400);
+      const tokenHash = ctx.token ? await sha256Base64url(ctx.token) : "";
+      const enc = new TextEncoder();
+      let unsub = () => {};
+      let ping: ReturnType<typeof setInterval> | undefined;
+      const cleanup = () => {
+        if (ping !== undefined) {
+          clearInterval(ping);
+          ping = undefined;
+        }
+        unsub();
+      };
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const write = (s: string) => controller.enqueue(enc.encode(s));
+          unsub = bus.subscribe({
+            clientId,
+            tokenHash,
+            send: (data) => {
+              // Drop a stalled consumer rather than buffer unboundedly: a large negative
+              // desiredSize means the client isn't draining. Throwing prunes it (onClose ->
+              // close); the browser reconnects and reconciles, so no data is lost.
+              if (controller.desiredSize !== null && controller.desiredSize < -256) {
+                throw new Error("slow consumer");
+              }
+              write(`data: ${data}\n\n`);
+            },
+            onClose: () => {
+              cleanup();
+              try {
+                controller.close();
+              } catch { /* already closed */ }
+            },
+          });
+          write(": connected\n\n");
+          ping = setInterval(() => {
+            try {
+              // Same backpressure guard as send(): a stalled consumer that sees no broadcasts
+              // still shouldn't accumulate pings unboundedly. cleanup() unsubscribes, which
+              // (via the bus onClose) closes the stream.
+              if (controller.desiredSize !== null && controller.desiredSize < -256) {
+                cleanup();
+                return;
+              }
+              write(": ping\n\n"); // keep-alive; self-prunes if the socket is dead
+            } catch {
+              cleanup();
+            }
+          }, 25_000);
+          req.signal.addEventListener("abort", cleanup, { once: true });
+        },
+        cancel() {
+          cleanup();
+        },
+      });
+      return new Response(stream, {
+        headers: {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          "connection": "keep-alive",
+          "x-accel-buffering": "no", // don't let a proxy buffer the stream
+        },
+      });
     }
 
     // ---- unfurl: fetch a page's <title> server-side (browsers can't, due to CORS) ----
@@ -510,7 +602,7 @@ async function route(
           if (!findBoard(state, body.toBoardId)) return json({ error: "unknown toBoardId" }, 400);
           commit([{ t: "moveColumnTo", columnId: id, toBoardId: body.toBoardId, index }]);
         } else {
-          commit([{ t: "moveColumn", boardId: loc.board.id, from: loc.index, to: index }]);
+          commit([{ t: "moveColumn", boardId: loc.board.id, columnId: id, to: index }]);
         }
         return json(columnView(id));
       }
@@ -522,7 +614,7 @@ async function route(
 Deno.serve({ port: PORT }, async (req) => {
   const url = new URL(req.url);
   const parts = url.pathname.split("/").filter(Boolean); // e.g. ["api","cards","<id>","move"]
-  const ctx: AuthContext = { refreshCookie: null };
+  const ctx: AuthContext = { refreshCookie: null, token: null };
   let res: Response;
   try {
     res = await route(req, url.pathname, url.searchParams, parts, req.method, ctx);

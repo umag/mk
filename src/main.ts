@@ -15,12 +15,13 @@ import { initDnd } from "./dnd";
 import { initCapture, startCapture } from "./capture";
 import { initKeyboard } from "./keyboard";
 import { initToast, toast } from "./toast";
-import { openDetail, closeDetail } from "./detail";
+import { closeDetail, openDetail, refreshIfOpen } from "./detail";
 import { closePalette, createBoard, exitArchive, newCard, openPalette, targetBoardForNewCard } from "./palette";
 import { isMenuOpen, openMenu } from "./menu";
 import { openFilterPopover } from "./filter";
 import { playSound, toggleMute } from "./sound";
-import { enqueueOp, loadWorkspace, onAuthRequired, onSynced, onSyncStatus, pushSnapshot, setSyncEnabled, unfurl } from "./sync/client";
+import { closeEvents, enqueueOp, flushNow, isSseConnected, loadWorkspace, onAuthRequired, onSynced, onSyncStatus, openEvents, pendingOpCount, pushSnapshot, setSyncEnabled, subscribeEvents, unfurl } from "./sync/client";
+import { canApplySnapshot, shouldSeed } from "./sync/reconcile";
 import { fetchAuthStatus, logout } from "./sync/auth";
 import { showLogin } from "./login";
 import type { ID } from "./types";
@@ -256,11 +257,35 @@ async function boot() {
     setSyncEnabled(false); // no server → pure in-memory
   } else {
     setSyncEnabled(true);
-    if (remote.boards.length) store.world = remote;
-    else seedServer = true;
+    if (shouldSeed(remote)) seedServer = true;
+    else store.world = remote;
   }
 
-  // The hidden Archive board + auto-archive of cards long-done (≥10 days).
+  // First run: seed the empty server with the initial world BEFORE any archive/sweep op is
+  // queued — otherwise a queued op could POST to /api/ops first, make the server non-empty, and
+  // 409 the seed PUT (losing the in-memory seed). On 409 another tab already seeded — adopt it.
+  let seedFailed = false;
+  if (seedServer) {
+    const seeded = await pushSnapshot(store.world);
+    if (seeded.status === 409) {
+      // Another tab won the seed race — adopt its world. If that adopt GET itself fails, we're
+      // stranded on our phantom local seedWorld: drop to in-memory-only rather than sync it.
+      if (!(await reconcile())) {
+        setSyncEnabled(false);
+        seedFailed = true;
+      }
+    } else if (!seeded.ok) {
+      // The seed PUT failed (transient network / 5xx). The server is still empty and our
+      // seedWorld lives only in memory — do NOT wire live sync, or the first reconcile's
+      // store.load would clobber it with the empty server. Drop to in-memory-only; the offline
+      // sync-dot surfaces it and a reload re-attempts the seed.
+      setSyncEnabled(false);
+      seedFailed = true;
+    }
+  }
+
+  // The hidden Archive board + auto-archive of cards long-done (≥10 days). The archive op now
+  // flushes to the already-seeded server (addBoard is id-deduped, so it's safe).
   store.ensureArchiveBoard();
   store.archiveDoneCards();
 
@@ -280,10 +305,34 @@ async function boot() {
   // page, URL kept in notes). Needs the server's /api/unfurl, so only when online.
   if (remote !== null) convertUrlCards(store);
 
-  if (seedServer) void pushSnapshot(store.world); // first run: seed the empty server
+  // Live sync: replay each server-broadcast op frame through the shared reducer; on a genuine
+  // reconnect, reconcile against any gap missed while disconnected. Only when a server is
+  // reachable AND (if this was a first-run seed) the seed actually landed.
+  if (remote !== null && !seedFailed) {
+    subscribeEvents((frame) => store.applyRemote(frame.ops), () => void reconcile());
+    // Keep the open detail sheet fresh (or force-close it) when a remote change lands.
+    store.subscribeData(refreshIfOpen);
+  }
 
-  // Long sessions: re-run the sweep hourly so cards archive without a reload.
-  setInterval(() => store.archiveDoneCards(), 60 * 60 * 1000);
+  // Long sessions: re-run the archive sweep hourly — but only while the live stream is DOWN;
+  // when it's up the server's own broadcast sweep already keeps every tab current.
+  setInterval(() => { if (!isSseConnected()) store.archiveDoneCards(); }, 60 * 60 * 1000);
+}
+
+/** Reconnect / seed-race reconcile: flush pending ops, fetch a fresh snapshot, and replace the
+ *  world ONLY when safe — the queue is drained AND nothing was applied while the GET was in
+ *  flight (canApplySnapshot). Otherwise a mid-fetch edit would be clobbered; the live op stream
+ *  converges us instead. */
+async function reconcile(): Promise<boolean> {
+  await flushNow();
+  const counterAtStart = ctx.store.applyCounter;
+  const remote = await loadWorkspace();
+  if (remote === null) return false; // unreachable / 401 (handled inside loadWorkspace)
+  if (canApplySnapshot(pendingOpCount(), counterAtStart, ctx.store.applyCounter)) {
+    ctx.store.load(remote);
+    return true;
+  }
+  return false; // an edit landed mid-GET — defer to the live stream, don't clobber
 }
 
 /** One-time-ish backfill: any card whose title is a bare URL gets unfurled. */
@@ -337,8 +386,10 @@ function wireAccountMenu() {
 async function doLogout() {
   await logout(); // DELETE /api/session — revokes the session + clears the cookie
   setSyncEnabled(false); // stop syncing under the now-dead session
+  closeEvents(); // and cut the live stream — the session is revoked
   await showLogin(); // gate until the user logs back in
   setSyncEnabled(true); // resume sync on the new session
+  openEvents(); // resume live sync on the new session
 }
 
 // Re-auth in flight guard, so a burst of queued ops yields one login prompt.
@@ -352,9 +403,11 @@ async function handleAuthRequired() {
   }
   if (reauthing) return;
   reauthing = true;
+  closeEvents(); // the session is dead — the (now 401-ing) live stream must be re-armed, not reused
   await showLogin();
   reauthing = false;
   setSyncEnabled(true); // flush the ops held during the expired-session window
+  openEvents(); // fresh live stream on the new session
 }
 
 /** Quiet confirmation that a batch persisted. */
