@@ -37,8 +37,28 @@ export function createSessionStore(
     "UPDATE sessions SET expires_at=? WHERE token_hash=?",
   );
 
+  /** Validate a session by the token's SHA-256 hash (never the raw token). Slides the
+   *  expiry forward when due. This is what the SSE broadcast bus calls per keep-alive tick
+   *  to prune streams whose session was revoked (logout / login-elsewhere) or expired. */
+  function verifyByHash(tokenHash: string, now: number): { valid: boolean; refreshedExpiresAt?: number } {
+    if (!tokenHash) return { valid: false };
+    const row = selectByHash.get(tokenHash) as { expires_at: number } | undefined;
+    if (!row) return { valid: false };
+    if (row.expires_at <= now) {
+      deleteByHash.run(tokenHash);
+      return { valid: false };
+    }
+    if (shouldRenew(row.expires_at, now, slide)) {
+      const refreshed = newExpiry(now, slide);
+      updateExpiry.run(refreshed, tokenHash);
+      return { valid: true, refreshedExpiresAt: refreshed };
+    }
+    return { valid: true };
+  }
+
   return {
     slide,
+    verifyByHash,
 
     /** Mint a new session, revoking any prior one (single active session). */
     async create(now: number): Promise<{ token: string; expiresAt: number }> {
@@ -64,21 +84,7 @@ export function createSessionStore(
       now: number,
     ): Promise<{ valid: boolean; refreshedExpiresAt?: number }> {
       if (!token) return { valid: false };
-      const tokenHash = await sha256Base64url(token);
-      const row = selectByHash.get(tokenHash) as
-        | { expires_at: number }
-        | undefined;
-      if (!row) return { valid: false };
-      if (row.expires_at <= now) {
-        deleteByHash.run(tokenHash);
-        return { valid: false };
-      }
-      if (shouldRenew(row.expires_at, now, slide)) {
-        const refreshed = newExpiry(now, slide);
-        updateExpiry.run(refreshed, tokenHash);
-        return { valid: true, refreshedExpiresAt: refreshed };
-      }
-      return { valid: true };
+      return verifyByHash(await sha256Base64url(token), now);
     },
 
     /** Revoke a session (logout). */

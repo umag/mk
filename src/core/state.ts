@@ -116,9 +116,13 @@ export function applyOp(s: WorldState, op: Op): WorldState {
       break;
     }
     case "moveColumn": {
+      // Identity-based: resolve the column's CURRENT index on op.boardId. If it's not there
+      // (it moved to another board since the op was minted), no-op — so an at-least-once
+      // retry can never splice the wrong column.
       const b = findBoard(s, op.boardId);
-      if (b && op.from >= 0 && op.from < b.columns.length) {
-        const [col] = b.columns.splice(op.from, 1);
+      const from = b ? b.columns.findIndex((c) => c.id === op.columnId) : -1;
+      if (b && from >= 0) {
+        const [col] = b.columns.splice(from, 1);
         if (col) b.columns.splice(clampIndex(op.to, b.columns.length), 0, col);
       }
       break;
@@ -196,7 +200,9 @@ export function applyOp(s: WorldState, op: Op): WorldState {
     }
     case "addComment": {
       const loc = findCard(s, op.cardId);
-      if (loc) loc.card.comments.push(op.comment);
+      // Dedup by comment id (like addCard/addBoard/addColumn) so an at-least-once flush
+      // retry — or a re-broadcast — can't duplicate the comment.
+      if (loc && !loc.card.comments.some((c) => c.id === op.comment.id)) loc.card.comments.push(op.comment);
       break;
     }
   }

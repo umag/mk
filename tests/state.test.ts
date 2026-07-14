@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Board, Card, WorldState } from "../src/types";
+import type { Op } from "../src/core/ops";
 import { applyOp, findCard, nextColumnOf } from "../src/core/state";
 
 const card = (id: string, title = id): Card => ({
@@ -67,15 +68,48 @@ describe("card ops", () => {
     applyOp(s, { t: "addComment", cardId: "k1", comment: { id: "cm1", author: "You", at: "now", text: "hi" } });
     expect(findCard(s, "k1")?.card.comments).toHaveLength(1);
   });
+  // addComment dedups by comment id (like addCard/addBoard/addColumn) so an at-least-once
+  // flush retry (or a re-broadcast) can't duplicate the comment.
+  it("is idempotent on duplicate comment id (safe op replay)", () => {
+    const s = world();
+    const op = { t: "addComment", cardId: "k1", comment: { id: "cm1", author: "You", at: "now", text: "hi" } } as const;
+    applyOp(s, op);
+    applyOp(s, op); // retry after a lost response
+    expect(findCard(s, "k1")?.card.comments.filter((c) => c.id === "cm1")).toHaveLength(1);
+  });
 });
 
 describe("column + board ops", () => {
-  it("inserts a column at an index and reorders columns", () => {
+  // moveColumn is identity-based (columnId + a cross-board guard), so an at-least-once retry
+  // can't move the wrong column after an interleaving reorder.
+  it("inserts a column at an index and reorders columns by identity", () => {
     const s = world();
     applyOp(s, { t: "addColumn", boardId: "b1", index: 1, column: { id: "cx", name: "Review", wip: null, cards: [] } });
     expect(s.boards[0]!.columns.map((c) => c.id)).toEqual(["c1", "cx", "c2", "c3"]);
-    applyOp(s, { t: "moveColumn", boardId: "b1", from: 1, to: 3 });
+    applyOp(s, { t: "moveColumn", boardId: "b1", columnId: "cx", to: 3 });
     expect(s.boards[0]!.columns.map((c) => c.id)).toEqual(["c1", "c2", "c3", "cx"]);
+  });
+  it("moveColumn moves by identity (columnId) and is idempotent on retry", () => {
+    const s = world(); // b1 columns: c1, c2, c3
+    const op: Op = { t: "moveColumn", boardId: "b1", columnId: "c1", to: 2 };
+    applyOp(s, op);
+    expect(s.boards[0]!.columns.map((c) => c.id)).toEqual(["c2", "c3", "c1"]);
+    applyOp(s, op); // retry (lost response): c1 already at its target -> unchanged
+    expect(s.boards[0]!.columns.map((c) => c.id)).toEqual(["c2", "c3", "c1"]);
+  });
+  // Coverage guard for the cross-board case (green now — the current reducer no-ops a
+  // from-less op — and green after: the identity reducer's board guard must no-op a
+  // stale retry once the column has moved to another board.
+  it("moveColumn no-ops on a stale retry after the column moved to another board", () => {
+    const s = world();
+    // b2 keeps a SECOND column (cy) so an unguarded reposition-in-place would visibly reorder it,
+    // while a boardId-guarded no-op leaves it alone — otherwise the test can't tell them apart.
+    applyOp(s, { t: "addBoard", board: { id: "b2", title: "Two", x: 0, y: 0, columns: [{ id: "cy", name: "Y", wip: null, cards: [] }] } });
+    applyOp(s, { t: "moveColumnTo", columnId: "c1", toBoardId: "b2", index: 1 }); // b2: [cy, c1]
+    applyOp(s, { t: "moveColumn", boardId: "b1", columnId: "c1", to: 0 }); // stale, refs b1
+    // Guarded reducer no-ops (c1 lives on b2 now, op.boardId=b1); an unguarded reposition would make b2 [c1, cy].
+    expect(s.boards[1]!.columns.map((c) => c.id)).toEqual(["cy", "c1"]); // b2 order preserved -> guard held
+    expect(s.boards[0]!.columns.map((c) => c.id)).toEqual(["c2", "c3"]); // b1 unaffected
   });
   it("renames and deletes a column", () => {
     const s = world();

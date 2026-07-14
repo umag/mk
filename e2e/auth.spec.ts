@@ -163,4 +163,23 @@ test.describe.serial("auth gate", () => {
     expect(Number(res.headers()["retry-after"])).toBeGreaterThan(0);
     await ctx.dispose();
   });
+
+  // The live-sync stream sits behind the SAME guard as every other write and streams ONLY
+  // to cookie sessions — a Bearer
+  // (automation) token must be refused, since a bearer connection has no session row and
+  // would be structurally un-revokable by the keep-alive sweep.
+  test("GET /api/events requires a session (401 without auth, before any stream)", async () => {
+    const ctx = await pwRequest.newContext();
+    expect((await ctx.get(`${BASE}/api/events`)).status()).toBe(401);
+    await ctx.dispose();
+  });
+
+  test("a Bearer token cannot open the SSE stream (cookie sessions only, so it stays revocable)", async () => {
+    const ctx = await pwRequest.newContext();
+    const res = await ctx.get(`${BASE}/api/events`, {
+      headers: { authorization: `Bearer ${API_TOKEN}` },
+    });
+    expect([401, 403]).toContain(res.status()); // refused despite a valid bearer
+    await ctx.dispose();
+  });
 });

@@ -1,7 +1,8 @@
 {
   "unstable": ["sloppy-imports"],
   "tasks": {
-    "server": "deno run --allow-net --allow-read --allow-write --allow-env --allow-ffi server/main.ts"
+    "server": "deno run --allow-net --allow-read --allow-write --allow-env --allow-ffi server/main.ts",
+    "test:server": "deno test --allow-net --allow-read --allow-write --allow-env --allow-ffi server/"
   },
   "fmt": {
     "exclude": ["node_modules", "dist", ".impeccable"]

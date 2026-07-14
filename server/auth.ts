@@ -30,6 +30,10 @@ export const COOKIE_NAME = "mk_session";
 
 export interface AuthContext {
   refreshCookie: string | null;
+  /** The validated cookie session token, set by guard() ONLY for a cookie session (never
+   *  for a Bearer/automation caller). The SSE route reads it to register the stream for
+   *  revocation and to refuse Bearer-only streaming (which has no revocable session). */
+  token: string | null;
 }
 
 export type Auth = Awaited<ReturnType<typeof createAuth>>;
@@ -138,6 +142,9 @@ export async function createAuth(db: DatabaseSync) {
   return {
     enabled,
     proxyDepth,
+    /** Validate a session by its token hash — the SSE broadcast bus uses this to prune
+     *  streams whose session was revoked or expired. Exposed so callers never need the store. */
+    verifyByHash: sessions.verifyByHash,
 
     /** Gate a non-allowlisted request. Returns a Response to deny, or null to
      *  proceed (and sets ctx.refreshCookie when a sliding session is renewed). */
@@ -165,6 +172,7 @@ export async function createAuth(db: DatabaseSync) {
         "";
       const res = await sessions.verify(token, now);
       if (res.valid) {
+        ctx.token = token; // a cookie session — expose it for the SSE route's revocation wiring
         if (res.refreshedExpiresAt) {
           ctx.refreshCookie = setSessionCookie(
             req,
